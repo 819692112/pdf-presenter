@@ -118,4 +118,3 @@ python pdf-presenter.py
 ## 贡献与反馈
 欢迎提交 Issue 反馈问题、提出功能建议，或通过 Pull Request 贡献代码。提交问题时，建议附上 Linux 发行版、桌面环境/窗口管理器、Python、PySide6、PyMuPDF 和 niri（如适用）的版本信息，以及可复现问题的步骤。
 
-欢迎提交 Issue 反馈问题、提出功能建议，或通过 Pull Request 贡献代码。提交问题时，建议附上 Linux 发行版、桌面环境/窗口管理器、Python、PySide6、PyMuPDF 和 niri（如适用）的版本信息，以及可复现问题的步骤。
