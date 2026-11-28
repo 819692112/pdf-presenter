@@ -19,7 +19,7 @@ PDF Presenter V0.7-3 DPI/Zoom 修复版
     10. Delete 删除选中的标注，U 撤销，Y 重做
     11. Q 退出程序
     12. 自动检测外接屏并选择展示窗口位置
-    13. 操作端全文档缩略图预览，点击缩略图快速跳转页面（Ctrl+P）
+    13. 操作端全文档缩略图预览，点击缩略图快速跳转页面（P）
 
 依赖：
     PySide6
@@ -51,6 +51,7 @@ from PySide6.QtGui import (
     QPixmap,
     QIcon,
     QCursor,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -160,6 +161,48 @@ class PresentationController(QObject):
         )
 
         self.load_annotations()
+
+    def replace_document(self, document, pdf_path):
+        """在不重建窗口/信号连接的情况下切换当前 PDF。"""
+        old_document = self.document
+        self.document = document
+        self.pdf_path = str(pdf_path)
+        self.page_count = len(document)
+
+        self.state = ViewState()
+        self.page_tops = []
+        y = 0.0
+        for i in range(self.page_count):
+            self.page_tops.append(y)
+            page = document.load_page(i)
+            y += float(page.rect.height) + self.page_gap
+        self.document_height = max(0.0, y - self.page_gap)
+        self.state.document_y = float(self.page.rect.height) / 2.0
+
+        self.pointer_page = -1
+        self.pointer_x = 0.0
+        self.pointer_y = 0.0
+        self.pointer_visible = False
+        self.pen_enabled = False
+        self.fill_enabled = False
+        self.current_stroke = None
+        self.select_mode = False
+        self.selected_strokes = set()
+        self.strokes = []
+        self.objects = []
+        self.selected_objects = set()
+        self.active_tool = "pan"
+        self.object_counter = 0
+        self.undo_stack = []
+        self.redo_stack = []
+        self.annotation_path = Path(self.pdf_path + ".presenter.json")
+        self.load_annotations()
+
+        try:
+            old_document.close()
+        except Exception:
+            pass
+        self.notify(f"已切换文档：{Path(self.pdf_path).name}")
 
     @property
     def page(self):
@@ -1598,10 +1641,6 @@ class PdfCanvas(QWidget):
             self.controller.toggle_select_mode()
         elif key == Qt.Key_B:
             self.controller.toggle_pen()
-        elif key == Qt.Key_F:
-            self.controller.fill_enabled = not self.controller.fill_enabled
-            self.controller.status_changed.emit(f"实体填充：{'开启' if self.controller.fill_enabled else '关闭'}（F）")
-            self.controller.changed.emit()
         elif key in (Qt.Key_R, Qt.Key_C, Qt.Key_A, Qt.Key_L, Qt.Key_W, Qt.Key_N, Qt.Key_T):
             tool_map = {Qt.Key_R: "rect", Qt.Key_C: "ellipse", Qt.Key_A: "star", Qt.Key_L: "line", Qt.Key_W: "arrow", Qt.Key_N: "number", Qt.Key_T: "text"}
             self.controller.set_tool(tool_map[key])
@@ -2206,9 +2245,13 @@ class ControlWindow(QMainWindow):
         self.control_screen_geometry = None
         self.control_output_name = None
         self.control_window_id = None
+        self.control_is_fullscreen = False
+        self._control_was_maximized = False
+        # 所有快捷键统一由控制窗口持有的 QShortcut 管理，不能依赖工具栏是否显示。
+        self._shortcuts = []
 
         self.setWindowTitle(
-            f"PDF Presenter - {pdf_path}"
+            f"PDF Presenter - {Path(pdf_path).name if pdf_path else '未打开文档'}"
         )
 
         self.resize(1100, 760)
@@ -2277,11 +2320,19 @@ class ControlWindow(QMainWindow):
 
         self.addToolBar(toolbar)
 
+        # O 通过 _add_action() 注册为独立 QShortcut；全屏隐藏工具栏时仍可打开文档。
+        self._add_action(toolbar, "文档 O", "O", self.open_pdf_dialog)
+        toolbar.addSeparator()
+
         self.preview_action = self.preview_dock.toggleViewAction()
-        self.preview_action.setText("全文档预览 Ctrl+P")
-        self.preview_action.setShortcut(QKeySequence("Ctrl+P"))
-        self.preview_action.setShortcutContext(Qt.WindowShortcut)
+        self.preview_action.setText("预览 P")
+        # P 使用独立 QShortcut；即使工具栏在全屏时隐藏，也能打开/关闭预览。
+        self.preview_action.setShortcut(QKeySequence())
         toolbar.addAction(self.preview_action)
+        self.preview_shortcut = QShortcut(QKeySequence("P"), self)
+        self._shortcuts.append(self.preview_shortcut)
+        self.preview_shortcut.setContext(Qt.WindowShortcut)
+        self.preview_shortcut.activated.connect(self.toggle_preview_dock)
 
         self._add_action(toolbar, "返回 U", "U", controller.undo_annotation)
         self._add_action(toolbar, "重做 Y", "Y", controller.redo_annotation)
@@ -2302,6 +2353,15 @@ class ControlWindow(QMainWindow):
         )
 
         toolbar.addSeparator()
+
+        # 第二行工具栏：将标注、视图及页码控制放在独立一行，避免单行过长。
+        toolbar2 = QToolBar("标注与页面控制")
+        toolbar2.setMovable(False)
+        # 明确创建工具栏换行；仅连续 addToolBar() 在 QMainWindow 中可能并排显示。
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(toolbar2)
+        toolbar = toolbar2
+
 
         self._add_action(
             toolbar,
@@ -2343,11 +2403,11 @@ class ControlWindow(QMainWindow):
             self
         )
         self.select_action.setCheckable(True)
-        self.select_action.setShortcut(QKeySequence("S"))
-        self.select_action.setShortcutContext(Qt.WindowShortcut)
+        self.select_action.setShortcut(QKeySequence())
         self.select_action.triggered.connect(
             lambda checked=False: controller.toggle_select_mode()
         )
+        self._add_shortcut("S", controller.toggle_select_mode)
         toolbar.addAction(self.select_action)
 
         toolbar.addSeparator()
@@ -2355,9 +2415,8 @@ class ControlWindow(QMainWindow):
         # 形状标注快捷键：R/C/A/L/W/N/T
         for title, shortcut, tool in [("矩形 R", "R", "rect"), ("圆形 C", "C", "ellipse"), ("星形 A", "A", "star"), ("直线 L", "L", "line"), ("箭头 W", "W", "arrow"), ("数字标 N", "N", "number"), ("文字 T", "T", "text")]:
             action = QAction(title, self)
-            action.setShortcut(QKeySequence(shortcut))
-            action.setShortcutContext(Qt.WindowShortcut)
             action.triggered.connect(lambda checked=False, t=tool: controller.set_tool(t))
+            self._add_shortcut(shortcut, lambda t=tool: controller.set_tool(t))
             toolbar.addAction(action)
 
         toolbar.addSeparator()
@@ -2376,13 +2435,17 @@ class ControlWindow(QMainWindow):
         self.width_spin.valueChanged.connect(controller.set_pen_width)
         toolbar.addWidget(self.width_spin)
 
-        self.fill_action = QAction("填充 F", self)
+        self.fill_action = QAction("填充 Ctrl+F", self)
         self.fill_action.setCheckable(True)
         self.fill_action.setChecked(False)
-        self.fill_action.setShortcut(QKeySequence("F"))
-        self.fill_action.setShortcutContext(Qt.WindowShortcut)
+        # Ctrl+F 独立于工具栏动作，控制端全屏隐藏工具栏后仍然可用。
+        self.fill_action.setShortcut(QKeySequence())
         self.fill_action.toggled.connect(lambda checked: setattr(controller, "fill_enabled", checked))
         toolbar.addAction(self.fill_action)
+        self.fill_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._shortcuts.append(self.fill_shortcut)
+        self.fill_shortcut.setContext(Qt.WindowShortcut)
+        self.fill_shortcut.activated.connect(self.fill_action.trigger)
 
         toolbar.addSeparator()
 
@@ -2391,12 +2454,30 @@ class ControlWindow(QMainWindow):
             "展示窗口 M",
             self
         )
-        self.presenter_action.setShortcut(QKeySequence("M"))
-        self.presenter_action.setShortcutContext(Qt.ApplicationShortcut)
+        # 展示窗口开关使用独立的应用级快捷键，不能依赖工具栏 QAction。
+        # 控制端全屏会隐藏工具栏，但 M 仍必须能够开关外屏展示窗口。
+        self.presenter_action.setShortcut(QKeySequence())
         self.presenter_action.triggered.connect(self.toggle_presenter)
         toolbar.addAction(self.presenter_action)
+        self.presenter_shortcut = QShortcut(QKeySequence("M"), self)
+        self._shortcuts.append(self.presenter_shortcut)
+        self.presenter_shortcut.setContext(Qt.ApplicationShortcut)
+        self.presenter_shortcut.activated.connect(self.toggle_presenter)
 
         toolbar.addSeparator()
+
+        self.fullscreen_action = QAction("全屏 F", self)
+        # 快捷键独立于工具栏 QAction：隐藏工具栏进入全屏后，F 仍然有效。
+        self.fullscreen_action.triggered.connect(self.toggle_control_fullscreen)
+        toolbar.addAction(self.fullscreen_action)
+        self.fullscreen_shortcut = QShortcut(QKeySequence("F"), self)
+        self._shortcuts.append(self.fullscreen_shortcut)
+        self.fullscreen_shortcut.setContext(Qt.WindowShortcut)
+        self.fullscreen_shortcut.activated.connect(self.toggle_control_fullscreen)
+
+        # 删除选中标注、退出当前工具也不再要求画布本身拥有键盘焦点。
+        self._add_shortcut(Qt.Key_Delete, self.controller.delete_selected_strokes)
+        self._add_shortcut(Qt.Key_Escape, self.exit_current_tool)
 
         self._add_action(
             toolbar,
@@ -2430,11 +2511,8 @@ class ControlWindow(QMainWindow):
             self.page_spin
         )
 
-        toolbar.addWidget(
-            QLabel(
-                f" / {controller.page_count} 页 "
-            )
-        )
+        self.page_count_label = QLabel(f" / {controller.page_count} 页 ")
+        toolbar.addWidget(self.page_count_label)
 
         self.setStatusBar(
             QStatusBar()
@@ -2454,6 +2532,103 @@ class ControlWindow(QMainWindow):
         self.sync_controls()
         self.sync_preview_selection()
         self.update_presenter_button()
+
+    def open_pdf_dialog(self):
+        """直接打开系统文件浏览器；文件对话框的位置栏也可输入完整路径。"""
+        current = self.controller.pdf_path
+        start_dir = str(Path(current).expanduser().parent) if current else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 PDF 文档（可用 Ctrl+L 输入路径）",
+            start_dir,
+            "PDF 文件 (*.pdf);;所有文件 (*)",
+        )
+        if path:
+            self._load_pdf_from_dialog(path, self)
+
+    def toggle_preview_dock(self):
+        """切换全文档预览；全屏时也可通过 P 打开并操作缩略图。"""
+        visible = not self.preview_dock.isVisible()
+        self.preview_dock.setVisible(visible)
+        if visible:
+            self.preview_dock.raise_()
+            self._schedule_preview_load()
+        self.preview_action.setChecked(visible)
+
+    def toggle_control_fullscreen(self):
+        """切换控制端全屏；全屏时隐藏两行工具栏和状态栏，预览面板仍可用。"""
+        if not self.control_is_fullscreen:
+            self._control_was_maximized = self.isMaximized()
+            self.control_is_fullscreen = True
+            for bar in self.findChildren(QToolBar):
+                bar.hide()
+            self.statusBar().hide()
+            self.showFullScreen()
+        else:
+            self.control_is_fullscreen = False
+            # 明确清除 Qt 全屏状态，再恢复原来的最大化/普通窗口状态。
+            self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
+            self.showNormal()
+            if self._control_was_maximized:
+                self.showMaximized()
+            for bar in self.findChildren(QToolBar):
+                bar.show()
+            self.statusBar().show()
+        self.canvas.setFocus()
+
+    def _load_pdf_from_dialog(self, path, dialog):
+        path = str(Path(path).expanduser().resolve())
+        if not Path(path).is_file():
+            QMessageBox.critical(self, "无法打开 PDF", f"文件不存在：\n{path}")
+            return
+        try:
+            document = fitz.open(path)
+            if document.is_encrypted:
+                document.close()
+                raise ValueError("PDF 已加密，请先解除密码保护。")
+            if len(document) == 0:
+                document.close()
+                raise ValueError("PDF 没有页面。")
+        except Exception as exc:
+            QMessageBox.critical(self, "无法打开 PDF", str(exc))
+            return
+
+        # 验证成功后才替换当前文档；失败时原文档和展示内容保持不变。
+        self.controller.replace_document(document, path)
+        self.presenter_action.setEnabled(True)
+        self.pdf_path = path
+        self.setWindowTitle(f"PDF Presenter - {Path(path).name}")
+
+        # 两个画布都清除旧文档的瓦片缓存，随后由共享控制器同步重绘。
+        self.canvas._tile_cache.clear()
+        self.presenter.canvas._tile_cache.clear()
+
+        # 重建控制端缩略图列表及页码范围。
+        self.preview_list.clear()
+        self._preview_items = []
+        self._preview_loaded = set()
+        self._preview_last_page = -1
+        for page_no in range(self.controller.page_count):
+            item = QListWidgetItem(f"第 {page_no + 1} 页\n载入预览…")
+            item.setData(Qt.UserRole, page_no)
+            item.setTextAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+            item.setSizeHint(QSize(150, 205))
+            self.preview_list.addItem(item)
+            self._preview_items.append(item)
+
+        self.page_spin.blockSignals(True)
+        self.page_spin.setRange(1, self.controller.page_count)
+        self.page_spin.setValue(1)
+        self.page_spin.blockSignals(False)
+        self.page_count_label.setText(f" / {self.controller.page_count} 页 ")
+        self._schedule_preview_load()
+        self.sync_controls()
+        self.sync_preview_selection()
+        self.update_color_action()
+        self.canvas.setFocus()
+        if isinstance(dialog, QDialog):
+            dialog.accept()
+        self.show_message(f"已打开：{Path(path).name}")
 
     def _preview_page_clicked(self, item):
         page_no = item.data(Qt.UserRole)
@@ -2535,6 +2710,14 @@ class ControlWindow(QMainWindow):
                 )
                 self._schedule_preview_load()
 
+    def _add_shortcut(self, sequence, callback, context=Qt.WindowShortcut):
+        """注册独立于工具栏的快捷键；工具栏隐藏时仍由控制窗口接收。"""
+        shortcut = QShortcut(QKeySequence(sequence), self)
+        shortcut.setContext(context)
+        shortcut.activated.connect(callback)
+        self._shortcuts.append(shortcut)
+        return shortcut
+
     def _add_action(
         self,
         toolbar,
@@ -2542,25 +2725,23 @@ class ControlWindow(QMainWindow):
         shortcut,
         callback
     ):
-        action = QAction(
-            title,
-            self
-        )
-
-        if shortcut:
-            action.setShortcut(
-                QKeySequence(shortcut)
-            )
-
-            action.setShortcutContext(
-                Qt.WindowShortcut
-            )
-
-        action.triggered.connect(
-            callback
-        )
-
+        action = QAction(title, self)
+        # QAction 只负责按钮点击；快捷键独立注册，避免工具栏隐藏后失效。
+        action.setShortcut(QKeySequence())
+        action.triggered.connect(callback)
         toolbar.addAction(action)
+        if shortcut:
+            self._add_shortcut(shortcut, callback)
+        return action
+
+    def exit_current_tool(self):
+        """全局 Esc：退出画笔/当前工具，即使焦点在预览面板也有效。"""
+        self.canvas._selecting = False
+        self.canvas._selection_start = None
+        self.canvas._selection_current = None
+        self.canvas._selection_pdf_start = None
+        self.controller.exit_pen_mode()
+        self.canvas.update()
 
     def update_color_action(self):
         """让操作栏颜色按钮的色块始终反映当前标注颜色。"""
@@ -2824,6 +3005,9 @@ class ControlWindow(QMainWindow):
             self.presenter_visible = False
             self.show_message("展示窗口已关闭（M）")
             self.update_presenter_button()
+            # 隐藏展示窗口后把 niri 焦点交还控制端，确保下一次按 M
+            # 仍由控制端接收；不调用 Qt activateWindow，避免额外抢焦点。
+            QTimer.singleShot(60, self._restore_control_focus)
         else:
             self.show_presenter_window(startup=False)
 
@@ -2870,9 +3054,8 @@ class ControlWindow(QMainWindow):
         zoom = self.controller.state.zoom
 
         self.setWindowTitle(
-            f"PDF Presenter - "
-            f"{value}/{self.controller.page_count} 页 - "
-            f"{zoom:.2f}×"
+            f"PDF Presenter - {Path(self.controller.pdf_path).name if self.controller.pdf_path else '未打开文档'} - "
+            f"{value}/{self.controller.page_count} 页 - {zoom:.2f}×"
         )
 
         self.statusBar().showMessage(
@@ -2882,7 +3065,7 @@ class ControlWindow(QMainWindow):
             f"{pen}    "
             f"框选：{'开启' if self.controller.select_mode else '关闭'}    "
             f"M 展示窗口开关    "
-            f"B 画笔    R矩形 C圆形 A星形 L直线 W箭头 N数字标 T文字 F填充    "
+            f"B 画笔    R矩形 C圆形 A星形 L直线 W箭头 N数字标 T文字 Ctrl+F填充    "
             f"S框选    Esc退出当前工具    "
             f"Q 退出程序"
         )
@@ -2917,8 +3100,8 @@ class PdfOpenDialog(QDialog):
 
     open_requested = Signal(str)
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setWindowTitle("PDF Presenter - 打开文档")
         self.setMinimumWidth(620)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
@@ -3069,14 +3252,46 @@ def main():
         start_document(args.pdf, app, no_presenter=args.no_presenter)
         return app.exec()
 
-    # 未传入 PDF 参数时，显示程序内的文档打开界面。
-    opener = PdfOpenDialog()
-    opener.open_requested.connect(
-        lambda path: opener.accept() if start_document(
-            path, app, no_presenter=args.no_presenter, parent=opener
-        ) else None
-    )
-    opener.show()
+    # 不强制启动时选择文档：先进入控制端主界面，再用“文档 O”打开 PDF。
+    # 用一页临时空白文档初始化画布；用户打开正式 PDF 后会原位替换它。
+    blank = fitz.open()
+    blank.new_page(width=595, height=842)
+    controller = PresentationController(blank, "")
+    presenter = PresenterWindow(controller)
+    control = ControlWindow(controller, "", presenter)
+    control.presenter_action.setEnabled(False)
+    control.show()
+
+    launch_screen = app.screenAt(QCursor.pos()) or app.primaryScreen()
+    if launch_screen is not None:
+        control.control_screen_name = launch_screen.name()
+        control.control_screen_geometry = launch_screen.availableGeometry()
+        area = launch_screen.availableGeometry()
+        control.move(
+            area.x() + max(0, (area.width() - control.width()) // 2),
+            area.y() + max(0, (area.height() - control.height()) // 2),
+        )
+
+    def capture_empty_control_target():
+        outputs = control._niri_outputs()
+        geom = control.frameGeometry()
+        cx = geom.x() + geom.width() // 2
+        cy = geom.y() + geom.height() // 2
+        for output in outputs:
+            logical = output.get("logical") or {}
+            ox, oy = logical.get("x", 0), logical.get("y", 0)
+            ow, oh = logical.get("width", 0), logical.get("height", 0)
+            if ow > 0 and oh > 0 and ox <= cx < ox + ow and oy <= cy < oy + oh:
+                control.control_output_name = output.get("name")
+                break
+        if not control.control_output_name:
+            control.control_output_name = control.control_screen_name or control._focused_output_name()
+        control.control_window_id = control._find_niri_window_id(control.windowTitle())
+        if control.control_window_id is None:
+            QTimer.singleShot(180, capture_empty_control_target)
+
+    QTimer.singleShot(180, capture_empty_control_target)
+    control.canvas.setFocus()
     return app.exec()
 
 
