@@ -48,7 +48,7 @@ python -m pip install PySide6 PyMuPDF
 ### 启动时直接打开 PDF
 
 ```bash
-python pdf_presenter.py "/path/to/document.pdf"
+python pdf-presenter.py "/path/to/document.pdf"
 ```
 
 路径中包含空格时，请使用引号。
@@ -58,12 +58,12 @@ python pdf_presenter.py "/path/to/document.pdf"
 不传入文档参数：
 
 ```bash
-python pdf_presenter.py
+python pdf-presenter.py
 ```
 
 随后在程序的文档打开界面中，可以通过文件选择器浏览 PDF，也可以在路径输入框中粘贴或输入 PDF 文件地址，再执行打开操作。
 
-> `pdf_presenter.py` 请替换为你保存的实际脚本文件名。
+> `pdf-presenter.py` 请替换为你保存的实际脚本文件名。
 
 ## 快捷键
 
