@@ -2239,6 +2239,8 @@ class ControlWindow(QMainWindow):
         # 记录展示窗口上次成功放置的 niri 输出。隐藏/重新显示时不重复移动，
         # 避免无意义的窗口状态变化；外屏断开时会清空。
         self.presenter_output_name = None
+        # 显示器拓扑变化后，即使展示窗口当时隐藏，也要在下次 M 时强制重新迁移。
+        self.presenter_needs_rehome = False
         # 每次 M 开关窗口都递增，用于废弃上一次显示周期遗留的延迟任务。
         self.presenter_generation = 0
         self.control_screen_name = None
@@ -2340,15 +2342,15 @@ class ControlWindow(QMainWindow):
 
         self._add_action(
             toolbar,
-            "上一页",
-            "Alt+Up",
+            "上一页 K",
+            "K",
             controller.previous_page
         )
 
         self._add_action(
             toolbar,
-            "下一页",
-            "Alt+Down",
+            "下一页 J",
+            "J",
             controller.next_page
         )
 
@@ -2365,8 +2367,8 @@ class ControlWindow(QMainWindow):
 
         self._add_action(
             toolbar,
-            "缩小",
-            "-",
+            "缩小 X",
+            "X",
             lambda: controller.set_zoom(
                 controller.state.zoom / 1.2
             )
@@ -2374,8 +2376,8 @@ class ControlWindow(QMainWindow):
 
         self._add_action(
             toolbar,
-            "放大",
-            "+",
+            "放大 Z",
+            "Z",
             lambda: controller.set_zoom(
                 controller.state.zoom * 1.2
             )
@@ -2383,8 +2385,8 @@ class ControlWindow(QMainWindow):
 
         self._add_action(
             toolbar,
-            "适合页面",
-            "0",
+            "适合页面 V",
+            "V",
             controller.fit_page
         )
 
@@ -2532,6 +2534,17 @@ class ControlWindow(QMainWindow):
         self.sync_controls()
         self.sync_preview_selection()
         self.update_presenter_button()
+
+        # 定时读取 niri 输出列表，处理外接屏热插拔；不依赖启动时的屏幕快照。
+        self._last_output_signature = self._read_output_signature()
+        self._display_monitor = QTimer(self)
+        self._display_monitor.setInterval(1200)
+        self._display_monitor.timeout.connect(self._check_display_hotplug)
+        self._display_monitor.start()
+        app = QApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._on_qt_screen_added)
+            app.screenRemoved.connect(self._on_qt_screen_removed)
 
     def open_pdf_dialog(self):
         """直接打开系统文件浏览器；文件对话框的位置栏也可输入完整路径。"""
@@ -2783,15 +2796,106 @@ class ControlWindow(QMainWindow):
                 return [dict(v, name=k) if isinstance(v, dict) else v for k, v in value.items()]
         return []
 
-    def _niri_outputs(self):
-        payload = self._niri_json("outputs")
+    def _outputs_from_payload(self, payload):
         if isinstance(payload, dict):
             value = payload.get("outputs", payload)
             if isinstance(value, dict):
-                return [dict(info, name=name) for name, info in value.items() if isinstance(info, dict)]
+                return [dict(info, name=name) for name, info in value.items()
+                        if isinstance(info, dict)]
             if isinstance(value, list):
                 return value
         return self._list_payload(payload, "outputs")
+
+    def _niri_outputs(self):
+        return self._outputs_from_payload(self._niri_json("outputs"))
+
+    def _on_qt_screen_added(self, _screen):
+        # Qt 通知可能早于 niri IPC 完成输出注册，分阶段重查。
+        for delay in (250, 700, 1400):
+            QTimer.singleShot(delay, self._check_display_hotplug)
+
+    def _on_qt_screen_removed(self, _screen):
+        # 屏幕移除时延迟查询，避免读到 niri 正在更新的中间状态。
+        for delay in (250, 700, 1400):
+            QTimer.singleShot(delay, self._check_display_hotplug)
+
+    def _read_output_signature(self):
+        """读取输出名和逻辑几何；None 表示 niri 查询暂时失败，不能误判为拔屏。"""
+        payload = self._niri_json("outputs")
+        if payload is None:
+            return None
+        outputs = self._outputs_from_payload(payload)
+        signature = []
+        for output in outputs:
+            if not isinstance(output, dict):
+                continue
+            name = output.get("name")
+            logical = output.get("logical") or {}
+            signature.append((
+                name,
+                logical.get("x"), logical.get("y"),
+                logical.get("width"), logical.get("height"),
+            ))
+        return tuple(sorted(signature, key=lambda item: str(item[0])))
+
+    def _check_display_hotplug(self):
+        """动态监测输出变化；重连时强制重新迁移，避免展示窗留在控制屏。"""
+        signature = self._read_output_signature()
+        if signature is None:
+            return  # IPC 短暂失败时保留上次状态，不把它当作拔屏。
+
+        topology_changed = signature != self._last_output_signature
+        if topology_changed:
+            self._last_output_signature = signature
+
+        outputs = self._niri_outputs()
+        self._refresh_control_output_name(outputs)
+        external = self.available_external_output()
+
+        if external is None:
+            if topology_changed:
+                # 外屏断开后保留“需要重新迁移”标记；即使展示窗口隐藏，
+                # 下次 M 打开时也不能沿用断开前的输出记录。
+                self.presenter_generation += 1
+                self.presenter_needs_rehome = True
+                actual_fullscreen = self._sync_presenter_fullscreen_state()
+                if self.presenter.isVisible() and (actual_fullscreen is True or
+                                                   (actual_fullscreen is None and self.presenter_niri_fullscreen)):
+                    self._unset_presenter_fullscreen()
+                self.presenter_niri_fullscreen = False
+                self.presenter_output_name = None
+                if self.presenter.isVisible():
+                    self._show_presenter_on_control_screen()
+                    self.presenter_visible = True
+                    QTimer.singleShot(80, self._restore_control_focus)
+                self.show_message("检测到外接屏断开；展示窗口已回到控制屏，可继续用 M 开关")
+            return
+
+        # 拔屏期间窗口可能被隐藏；重新接入后仍保留迁移请求，直到实际 IPC 成功。
+        needs_rehome = (topology_changed or self.presenter_needs_rehome
+                        or self.presenter_output_name != external)
+        if self.presenter.isVisible() and needs_rehome:
+            self.presenter_generation += 1
+            generation = self.presenter_generation
+            actual_fullscreen = self._sync_presenter_fullscreen_state()
+            if actual_fullscreen is True:
+                self._unset_presenter_fullscreen()
+
+            target_screen = self._qt_screen_for_output(external)
+            target_geometry = target_screen.availableGeometry() if target_screen else None
+            self.presenter.show_on_screen(
+                target_geometry, fullscreen=False, target_screen=target_screen
+            )
+            self.presenter_visible = True
+            self.presenter_output_name = None
+            self.presenter_needs_rehome = True
+            QTimer.singleShot(180, lambda: self._move_presenter_with_niri(
+                external, generation=generation, force_move=True
+            ))
+            self.show_message(f"检测到显示器布局变化，展示窗口正在切换到 {external}")
+        elif topology_changed:
+            self.presenter_needs_rehome = True
+            self.show_message("显示器连接状态已更新；下次打开展示窗口时将重新定位")
 
     def _focused_output_name(self):
         payload = self._niri_json("focused-output")
@@ -2813,27 +2917,104 @@ class ControlWindow(QMainWindow):
         outputs = self._niri_outputs()
         if len(outputs) < 2:
             return None
-        # 控制端输出在启动时捕获并固定；不能在每次 M 时重新读 focused-output，
-        # 否则鼠标/焦点曾到过外屏时，可能把控制屏误判成展示屏。
-        control_name = self.control_output_name
-        if not control_name:
-            control_name = self._focused_output_name()
-        if not control_name:
-            control_name = self.control_screen_name
+        # 每次查找外屏前，按控制窗口当前位置校正控制输出名；
+        # 防止断开/单屏操作/重新接入后仍沿用旧输出名。
+        control_name = self._refresh_control_output_name(outputs)
         names = [o.get("name") for o in outputs if isinstance(o, dict) and o.get("name")]
+        if control_name not in names:
+            control_name = self._focused_output_name()
+        if control_name not in names:
+            control_name = self.control_screen_name
+        if control_name not in names and len(names) == 2:
+            # 最后兜底：若控制输出无法从窗口几何判断，按 Qt 当前控制屏名称匹配。
+            screen = self._live_control_screen()
+            if screen is not None and screen.name() in names:
+                control_name = screen.name()
         return next((name for name in names if name != control_name), None)
 
-    def _find_niri_window_id(self, title):
+    def _find_niri_window(self, title):
         payload = self._niri_json("windows")
         windows = self._list_payload(payload, "windows")
         if not windows and isinstance(payload, dict):
             windows = [v for v in payload.values() if isinstance(v, dict)]
         for window in windows:
             if isinstance(window, dict) and window.get("title") == title:
-                return window.get("id")
+                return window
         return None
 
-    def _move_presenter_with_niri(self, output_name, attempt=0, generation=None):
+    def _find_niri_window_id(self, title):
+        window = self._find_niri_window(title)
+        return window.get("id") if window else None
+
+    def _sync_presenter_fullscreen_state(self, output_name=None):
+        """niri 26.04 的 windows JSON 不含 is_fullscreen，改用窗口布局尺寸判断。"""
+        window = self._find_niri_window("PDF Presenter - 展示窗口")
+        if window is None:
+            return None
+        actual = window.get("is_fullscreen")
+        if isinstance(actual, bool):
+            self.presenter_niri_fullscreen = actual
+            return actual
+        layout = window.get("layout") or {}
+        size = layout.get("tile_size") or layout.get("window_size")
+        if not (isinstance(size, (list, tuple)) and len(size) >= 2):
+            return None
+        try:
+            ww, wh = float(size[0]), float(size[1])
+        except (TypeError, ValueError):
+            return None
+        if ww <= 0 or wh <= 0:
+            return None
+        outputs = self._niri_outputs()
+        target = next((o for o in outputs if isinstance(o, dict)
+                       and o.get("name") == output_name), None) if output_name else None
+        for output in ([target] if target else outputs):
+            if not isinstance(output, dict):
+                continue
+            logical = output.get("logical") or {}
+            try:
+                ow, oh = float(logical.get("width", 0)), float(logical.get("height", 0))
+            except (TypeError, ValueError):
+                continue
+            if ow > 0 and oh > 0 and abs(ww - ow) <= 2 and abs(wh - oh) <= 2:
+                self.presenter_niri_fullscreen = True
+                return True
+        self.presenter_niri_fullscreen = False
+        return False
+
+    def _refresh_control_output_name(self, outputs=None):
+        """根据控制窗口当前位置刷新控制输出，避免单屏运行后沿用过期屏幕名。"""
+        outputs = outputs if outputs is not None else self._niri_outputs()
+        if not outputs:
+            return self.control_output_name
+        geom = self.frameGeometry()
+        cx = geom.x() + geom.width() // 2
+        cy = geom.y() + geom.height() // 2
+        for output in outputs:
+            if not isinstance(output, dict):
+                continue
+            logical = output.get("logical") or {}
+            try:
+                ox, oy = int(logical.get("x", 0)), int(logical.get("y", 0))
+                ow, oh = int(logical.get("width", 0)), int(logical.get("height", 0))
+            except (TypeError, ValueError):
+                continue
+            if ow > 0 and oh > 0 and ox <= cx < ox + ow and oy <= cy < oy + oh:
+                self.control_output_name = output.get("name")
+                return self.control_output_name
+        names = [o.get("name") for o in outputs if isinstance(o, dict) and o.get("name")]
+        if self.control_output_name not in names:
+            screen = self._live_control_screen()
+            if screen is not None:
+                match = next((o.get("name") for o in outputs
+                              if isinstance(o, dict) and o.get("name") == screen.name()), None)
+                if match:
+                    self.control_output_name = match
+            if self.control_output_name not in names and len(names) == 1:
+                self.control_output_name = names[0]
+        return self.control_output_name
+
+    def _move_presenter_with_niri(self, output_name, attempt=0, generation=None, force_move=False):
         if generation is None:
             generation = self.presenter_generation
         if generation != self.presenter_generation or not self.presenter.isVisible() or not output_name:
@@ -2843,28 +3024,31 @@ class ControlWindow(QMainWindow):
         live_names = {o.get("name") for o in self._niri_outputs() if isinstance(o, dict)}
         if output_name not in live_names:
             # 外屏拔除后，若 niri 仍保留全屏状态，先切回普通窗口再回退控制屏。
+            self.presenter_needs_rehome = True
             if self.presenter_niri_fullscreen:
                 self._unset_presenter_fullscreen()
             self.presenter_output_name = None
-            self.presenter.show_on_screen(self._live_control_geometry(), fullscreen=False)
+            self._show_presenter_on_control_screen()
             self.show_message("外接屏已断开，展示窗口已回到控制屏")
             return
         window_id = self._find_niri_window_id("PDF Presenter - 展示窗口")
         if window_id is None:
             if attempt < 20:
                 QTimer.singleShot(100, lambda: self._move_presenter_with_niri(
-                    output_name, attempt + 1, generation))
+                    output_name, attempt + 1, generation, force_move))
             else:
+                self.presenter_needs_rehome = True
                 self.show_message("niri 未识别展示窗口，请检查 niri msg --json windows")
             return
         try:
             # 同一输出上隐藏后重新显示，不再重复 move-window-to-monitor。
             # 尤其不要在已经全屏的窗口上反复执行移动动作。
-            if self.presenter_output_name != output_name:
+            if force_move or self.presenter_output_name != output_name:
                 subprocess.run(["niri", "msg", "action", "move-window-to-monitor",
                                 "--id", str(window_id), output_name],
                                capture_output=True, text=True, timeout=2, check=True)
                 self.presenter_output_name = output_name
+            self.presenter_needs_rehome = False
 
             # niri 默认会聚焦新建的顶层窗口；如果用户启用了
             # warp-mouse-to-focus，鼠标也会随焦点移动。普通 Wayland 客户端
@@ -2878,7 +3062,14 @@ class ControlWindow(QMainWindow):
             QTimer.singleShot(400, lambda: self._set_presenter_fullscreen(
                 window_id, output_name, generation))
         except Exception as exc:
-            self.show_message(f"移动展示窗口失败：{exc}")
+            if attempt < 8:
+                # 热插拔后 niri 可能先更新输出列表、稍后才完成窗口/输出布局更新。
+                # 对同一代迁移任务做有限重试，避免一次 IPC 竞态就停留在内屏。
+                QTimer.singleShot(250, lambda: self._move_presenter_with_niri(
+                    output_name, attempt + 1, generation, True))
+            else:
+                self.presenter_needs_rehome = True
+                self.show_message(f"移动展示窗口失败（已重试）：{exc}")
 
     def _restore_control_focus(self):
         """将焦点交还给控制窗口；不调用 Qt activateWindow/setFocus。"""
@@ -2899,9 +3090,8 @@ class ControlWindow(QMainWindow):
         except Exception:
             return False
 
-    def _live_control_geometry(self):
-        # 每次回退到单屏时重新查询 QApplication.screens()，不复用热拔插前
-        # 的 QScreen。优先按稳定的 screen name 匹配，其次使用 primaryScreen。
+    def _live_control_screen(self):
+        # 每次回退时重新查询 QApplication.screens()，绝不复用拔插前的 QScreen。
         app = QApplication.instance()
         if app is None:
             return None
@@ -2912,7 +3102,19 @@ class ControlWindow(QMainWindow):
                          if self.control_screen_name and sc.name() == self.control_screen_name), None)
         if selected is None:
             selected = app.primaryScreen() or screens[0]
-        return selected.availableGeometry()
+        return selected
+
+    def _live_control_geometry(self):
+        screen = self._live_control_screen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _show_presenter_on_control_screen(self):
+        """将展示窗口绑定到当前有效的控制屏，兼容外屏热拔插后的 Qt 屏幕对象变化。"""
+        screen = self._live_control_screen()
+        geometry = screen.availableGeometry() if screen is not None else None
+        self.presenter.show_on_screen(
+            geometry, fullscreen=False, target_screen=screen
+        )
 
     def _set_presenter_fullscreen(self, window_id, output_name, generation=None):
         """仅在首次进入外屏展示时切换全屏；后续 hide/show 保留 niri 状态。"""
@@ -2920,9 +3122,13 @@ class ControlWindow(QMainWindow):
             return False
         if not self.presenter.isVisible():
             return False
-        # niri 的 fullscreen-window 是 toggle，不是 set。
-        # 隐藏窗口不会销毁 niri 窗口的全屏状态，因此再次显示时绝不能再 toggle。
-        if self.presenter_niri_fullscreen:
+        # 先同步 niri 实际状态，防止热插拔/单屏期间 compositor 自动调整状态后，
+        # 本地布尔值与 niri 不一致，导致 toggle 方向相反。
+        actual_fullscreen = self._sync_presenter_fullscreen_state(output_name)
+        if actual_fullscreen is True:
+            self._restore_control_focus()
+            return True
+        if actual_fullscreen is None and self.presenter_niri_fullscreen:
             self._restore_control_focus()
             return True
         try:
@@ -2930,22 +3136,44 @@ class ControlWindow(QMainWindow):
                 ["niri", "msg", "action", "fullscreen-window", "--id", str(window_id)],
                 capture_output=True, text=True, timeout=2, check=True
             )
-            self.presenter_niri_fullscreen = True
             self._restore_control_focus()
-            self.show_message(f"展示窗口已移至 {output_name} 并全屏")
+            QTimer.singleShot(500, lambda: self._verify_presenter_fullscreen(
+                window_id, output_name, generation))
+            self.show_message(f"展示窗口已请求移至 {output_name} 并全屏")
             return True
         except Exception as exc:
             self.show_message(f"设置展示窗口全屏失败：{exc}")
             return False
 
+    def _verify_presenter_fullscreen(self, window_id, output_name, generation=None):
+        if generation is not None and generation != self.presenter_generation:
+            return
+        if not self.presenter.isVisible():
+            return
+        actual = self._sync_presenter_fullscreen_state(output_name)
+        if actual is True:
+            self.presenter_niri_fullscreen = True
+            self.show_message(f"展示窗口已在 {output_name} 全屏")
+        elif actual is False:
+            self.presenter_niri_fullscreen = False
+            self.presenter_needs_rehome = True
+            self.show_message("展示窗口尚未全屏；已校正状态，下次切换时将重新迁移")
+
     def _unset_presenter_fullscreen(self):
         """通过同一个 toggle 动作退出全屏；niri 26.04 没有 unset 专用动作。"""
-        if not self.presenter_niri_fullscreen:
+        actual_fullscreen = self._sync_presenter_fullscreen_state()
+        if actual_fullscreen is False:
+            self.presenter_niri_fullscreen = False
+            return True
+        if actual_fullscreen is None and not self.presenter_niri_fullscreen:
             return True
         window_id = self._find_niri_window_id("PDF Presenter - 展示窗口")
         if window_id is None:
-            self.show_message("未找到展示窗口，暂不能安全退出全屏；请稍后再按 M")
-            return False
+            # 显示器热拔插时，niri 可能已重建/移除窗口记录；清除陈旧标记，
+            # 不让后续 M 在单屏模式下被过期的全屏状态卡住。
+            self.presenter_niri_fullscreen = False
+            self.presenter_output_name = None
+            return True
         try:
             subprocess.run(
                 ["niri", "msg", "action", "fullscreen-window", "--id", str(window_id)],
@@ -2954,8 +3182,12 @@ class ControlWindow(QMainWindow):
             self.presenter_niri_fullscreen = False
             return True
         except Exception as exc:
-            self.show_message(f"退出展示窗口全屏失败：{exc}")
-            return False
+            # 外屏变化期间 niri 可能拒绝对已迁移窗口执行 toggle；放弃旧状态，
+            # 允许展示窗口回退到控制屏，后续热插拔检测会重新设置全屏。
+            self.presenter_niri_fullscreen = False
+            self.presenter_output_name = None
+            self.show_message(f"显示器变化期间已重置展示窗口全屏状态：{exc}")
+            return True
 
     def show_presenter_window(self, startup=False):
         self.presenter_generation += 1
@@ -2972,8 +3204,10 @@ class ControlWindow(QMainWindow):
             self.update_presenter_button()
             # Qt/Wayland 对 setScreen 的执行因合成器而异；映射后再用 niri
             # IPC 校正输出并全屏。缩短等待，避免窗口在错误输出停留。
-            QTimer.singleShot(80, lambda: self._move_presenter_with_niri(
-                output_name, generation=generation))
+            # 每次 M 打开展示窗口都重新用 niri 指定目标输出。
+            # hide/show 后 Qt Wayland surface 可能重新映射到控制屏，不能只信任缓存输出名。
+            QTimer.singleShot(220, lambda: self._move_presenter_with_niri(
+                output_name, generation=generation, force_move=True))
             if startup:
                 self.show_message(f"检测到外接屏 {output_name}，正在启动展示窗口")
             return
@@ -2988,7 +3222,8 @@ class ControlWindow(QMainWindow):
             if not self._unset_presenter_fullscreen():
                 return
         self.presenter_output_name = None
-        self.presenter.show_on_screen(self._live_control_geometry(), fullscreen=False)
+        self.presenter_needs_rehome = True
+        self._show_presenter_on_control_screen()
         self.presenter_visible = True
         self.update_presenter_button()
         QTimer.singleShot(40, self._restore_control_focus)
@@ -3064,6 +3299,7 @@ class ControlWindow(QMainWindow):
             f"页码：{value}/{self.controller.page_count}    "
             f"{pen}    "
             f"框选：{'开启' if self.controller.select_mode else '关闭'}    "
+            f"K上一页 J下一页 Z放大 X缩小 V适合页面    "
             f"M 展示窗口开关    "
             f"B 画笔    R矩形 C圆形 A星形 L直线 W箭头 N数字标 T文字 Ctrl+F填充    "
             f"S框选    Esc退出当前工具    "
