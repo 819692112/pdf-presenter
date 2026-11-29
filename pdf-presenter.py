@@ -1714,7 +1714,7 @@ class PdfCanvas(QWidget):
             and self.controller.is_zoomed
         ):
             self.controller.pan_screen_pixels(
-                -70,
+                70,
                 0,
                 self.current_scale()
             )
@@ -1724,7 +1724,7 @@ class PdfCanvas(QWidget):
             and self.controller.is_zoomed
         ):
             self.controller.pan_screen_pixels(
-                70,
+                -70,
                 0,
                 self.current_scale()
             )
